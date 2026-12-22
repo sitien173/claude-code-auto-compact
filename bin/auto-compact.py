@@ -35,6 +35,22 @@ from typing import List, Optional
 
 # The Claude Code prompt glyph (U+276F).
 PROMPT_MARKER_DEFAULT = "\N{HEAVY RIGHT-POINTING ANGLE QUOTATION MARK ORNAMENT}"
+# Footer text Claude Code shows while a turn runs. The prompt glyph stays on
+# screen during a turn, so the glyph alone does not mean "idle".
+BUSY_MARKER_DEFAULT = "esc to interrupt"
+SCREEN_TAIL_LINES = 12
+# Identity of the target pane, recorded by the foreground copy while its
+# environment is fresh. A psmux client whose TMUX names a stopped server falls
+# back to another server, so "%1" can then resolve to a pane in a different
+# session. The worker checks this identity before each capture and key send.
+PANE_IDENTITY_FORMAT = "#{pid}|#{session_name}|#{pane_id}|#{pane_pid}"
+# The identity plus the copy mode flag, read in one call before each key send.
+PANE_STATE_FORMAT = PANE_IDENTITY_FORMAT + "|#{pane_in_mode}"
+
+
+class PaneChanged(Exception):
+    """The target pane is gone, resolves to a different pane, or cannot take keys."""
+
 MUX_CANDIDATES = ("tmux", "psmux", "pmux")
 
 DETACHED_PROCESS = 0x00000008
@@ -75,9 +91,14 @@ def find_mux(override: Optional[str] = None) -> Optional[str]:
     return None
 
 
-def state_file_for(pane: str, tmpdir: Optional[str] = None) -> Path:
-    """Per-pane debounce state file, keyed on TMUX_PANE (same key as the .sh)."""
-    sid = "tmux-" + re.sub(r"[^a-zA-Z0-9]", "_", pane)
+def state_file_for(pane: str, tmpdir: Optional[str] = None,
+                   server_pid: str = "") -> Path:
+    """Per-pane debounce state file (same key as the .sh).
+
+    psmux runs one server per session, and each server numbers its panes from
+    %1, so the server PID is part of the key.
+    """
+    sid = "tmux-" + re.sub(r"[^a-zA-Z0-9]", "_", server_pid + pane)
     return Path(tmpdir or tempfile.gettempdir()) / ("auto-compact.%s.last" % sid)
 
 
@@ -103,6 +124,39 @@ def prompt_visible(capture: str, marker: str, tail: int = 8) -> bool:
     return any(marker in line for line in lines[-tail:])
 
 
+def is_idle(capture: str, prompt_marker: str, busy_marker: str,
+            tail: int = SCREEN_TAIL_LINES) -> bool:
+    """True when the prompt shows and the busy marker does not.
+
+    Text submitted while Claude Code runs a turn becomes a mid-turn message,
+    so a slash command must only be typed when the session is idle.
+    """
+    if not prompt_visible(capture, prompt_marker, tail):
+        return False
+    return not prompt_visible(capture, busy_marker, tail)
+
+
+def normalize_text(text: str) -> str:
+    """Turn line breaks into spaces.
+
+    The text is typed, not pasted, and a typed line break can submit the
+    prompt early, cutting the summary short.
+    """
+    return " ".join(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+
+
+def chunks(text: str, size: int) -> List[str]:
+    """Split text into pieces of at most size characters."""
+    size = max(1, size)
+    return [text[i:i + size] for i in range(0, len(text), size)]
+
+
+def split_state(state: str):
+    """Split a PANE_STATE_FORMAT result into (identity, in_mode)."""
+    identity, _, in_mode = state.rpartition("|")
+    return identity, in_mode == "1"
+
+
 def _log(message: str) -> None:
     path = os.environ.get("AUTO_COMPACT_LOG")
     if not path:
@@ -126,6 +180,64 @@ def _mux(mux: str, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _query(mux: str, pane: str, fmt: str) -> str:
+    """Return display-message output for pane, or '' when the query fails."""
+    try:
+        proc = _mux(mux, "display-message", "-p", "-t", pane, fmt)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def pane_identity(mux: str, pane: str) -> str:
+    """Return the pane identity string, or '' when the query fails."""
+    return _query(mux, pane, PANE_IDENTITY_FORMAT)
+
+
+def _check_pane(mux: str, pane: str, leave_mode: bool = False) -> None:
+    """Stop unless the pane is the recorded one.
+
+    With leave_mode, also take the pane out of copy mode. In copy mode the
+    multiplexer gives keys to copy mode, not to Claude Code, so typed text is
+    lost. capture-pane still shows the normal screen there, so the idle check
+    cannot see copy mode. The wait for idle does not leave copy mode, so the
+    user can scroll back while a turn runs.
+    """
+    expected = os.environ.get("AUTO_COMPACT_PANE_IDENTITY", "")
+    for attempt in range(2):
+        actual, in_mode = split_state(_query(mux, pane, PANE_STATE_FORMAT))
+        if expected and actual != expected:
+            raise PaneChanged("pane %s is now %r, expected %r" % (pane, actual, expected))
+        if not (leave_mode and in_mode):
+            return
+        if attempt == 0:
+            _mux(mux, "send-keys", "-t", pane, "-X", "cancel")
+            _log("pane %s was in copy mode; left copy mode" % pane)
+            time.sleep(0.2)
+    raise PaneChanged("pane %s stays in copy mode" % pane)
+
+
+def _send(mux: str, pane: str, *keys: str) -> None:
+    _check_pane(mux, pane, leave_mode=True)
+    _mux(mux, "send-keys", "-t", pane, *keys)
+
+
+def _type(mux: str, pane: str, text: str) -> None:
+    """Type text in small chunks so Claude Code does not see a paste.
+
+    One large burst becomes "[Pasted text #1]" in the prompt. A slash command
+    hidden inside a paste is not run as a command; it is sent to the model as
+    a normal message. Small chunks with short gaps read as typing.
+    """
+    size = int(env_float("AUTO_COMPACT_TYPE_CHUNK", 100))
+    gap = env_float("AUTO_COMPACT_TYPE_GAP_SECS", 0.04)
+    for part in chunks(normalize_text(text), size):
+        _send(mux, pane, "-l", "--", part)
+        time.sleep(gap)
+
+
 def _capture(mux: str, pane: str) -> str:
     try:
         proc = _mux(mux, "capture-pane", "-p", "-t", pane)
@@ -138,10 +250,11 @@ def _capture(mux: str, pane: str) -> str:
 # Flow
 # ---------------------------------------------------------------------------
 
-def _spawn_detached(args: List[str], mux: str) -> None:
+def _spawn_detached(args: List[str], mux: str, identity: str) -> None:
     env = dict(os.environ)
     env["AUTO_COMPACT_DETACHED"] = "1"
     env["AUTO_COMPACT_TMUX"] = mux
+    env["AUTO_COMPACT_PANE_IDENTITY"] = identity
     cmd = [sys.executable, os.path.abspath(__file__)] + args
     base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     last_error: Optional[OSError] = None
@@ -168,8 +281,14 @@ def _foreground(args: List[str]) -> int:
               "or psmux missing); skipping", file=sys.stderr)
         return 0
 
+    identity = pane_identity(mux, pane)
+    if not identity:
+        print("auto-compact: could not query pane %s with %s; skipping" % (pane, mux),
+              file=sys.stderr)
+        return 0
+
     debounce = int(env_float("AUTO_COMPACT_DEBOUNCE_SECS", 300))
-    state = state_file_for(pane)
+    state = state_file_for(pane, server_pid=identity.split("|", 1)[0] + "_")
     now = int(time.time())
     elapsed = debounce_check(state, now, debounce)
     if elapsed is not None:
@@ -186,11 +305,28 @@ def _foreground(args: List[str]) -> int:
     except OSError:
         pass
 
-    _spawn_detached(args, mux)
+    _spawn_detached(args, mux, identity)
     print("auto-compact: detached to background; /compact will fire "
           "asynchronously in this session. Do not narrate whether it ran - your "
           "context will be replaced when it processes.")
     return 0
+
+
+def _wait_idle(mux: str, pane: str, prompt_marker: str, busy_marker: str,
+               timeout: float, poll: float = 0.5, stable: int = 2) -> bool:
+    """Poll the pane until it is idle in stable consecutive checks."""
+    deadline = time.time() + timeout
+    streak = 0
+    while time.time() < deadline:
+        _check_pane(mux, pane)
+        if is_idle(_capture(mux, pane), prompt_marker, busy_marker):
+            streak += 1
+            if streak >= stable:
+                return True
+        else:
+            streak = 0
+        time.sleep(poll)
+    return False
 
 
 def _worker(args: List[str]) -> int:
@@ -199,32 +335,40 @@ def _worker(args: List[str]) -> int:
     pane = os.environ["TMUX_PANE"]
     mux = os.environ["AUTO_COMPACT_TMUX"]
     enter_delay = env_float("AUTO_COMPACT_TMUX_ENTER_DELAY_SECS", 0.4)
+    start_delay = env_float("AUTO_COMPACT_START_DELAY_SECS", 1)
+    idle_timeout = env_float("AUTO_COMPACT_IDLE_TIMEOUT_SECS", 600)
     start_wait = env_float("AUTO_COMPACT_CONTINUATION_START_SECS", 5)
     timeout = env_float("AUTO_COMPACT_CONTINUATION_TIMEOUT_SECS", 240)
     marker = os.environ.get("AUTO_COMPACT_PROMPT_MARKER") or PROMPT_MARKER_DEFAULT
+    busy = os.environ.get("AUTO_COMPACT_BUSY_MARKER") or BUSY_MARKER_DEFAULT
 
-    _mux(mux, "send-keys", "-t", pane, "-l", "/compact " + summary)
-    # Claude Code shows a long burst as [Pasted text]; an Enter sent inside
-    # the paste window is absorbed as content. Pause so the detector closes.
+    # The caller's turn is still running when this worker starts. Text typed
+    # now would arrive as a mid-turn message instead of a slash command, so
+    # wait until the turn ends and the session is idle.
+    time.sleep(start_delay)
+    if not _wait_idle(mux, pane, marker, busy, idle_timeout):
+        _log("session did not become idle within %ss; /compact not sent" % idle_timeout)
+        return 0
+
+    _type(mux, pane, "/compact " + summary)
+    # Pause before Enter so the input has settled and any paste detector has
+    # closed; an Enter inside a paste window is absorbed as content.
     time.sleep(enter_delay)
-    _mux(mux, "send-keys", "-t", pane, "Enter")
+    _send(mux, pane, "Enter")
     _log("sent /compact to pane %s" % pane)
 
     if continuation:
-        # Let /compact start before looking for the prompt, so the pre-compact
-        # prompt is not mistaken for the post-compact one.
+        # Let /compact start before checking for idle, so the pre-compact
+        # screen is not mistaken for the post-compact one.
         time.sleep(start_wait)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if prompt_visible(_capture(mux, pane), marker):
-                time.sleep(1)  # let the prompt finish redrawing
-                _mux(mux, "send-keys", "-t", pane, "-l", continuation)
-                _mux(mux, "send-keys", "-t", pane, "Enter")
-                _log("sent continuation")
-                break
-            time.sleep(2)
+        if _wait_idle(mux, pane, marker, busy, timeout):
+            time.sleep(1)  # let the prompt finish redrawing
+            _type(mux, pane, continuation)
+            time.sleep(enter_delay)
+            _send(mux, pane, "Enter")
+            _log("sent continuation")
         else:
-            _log("prompt marker not seen before timeout; continuation dropped")
+            _log("session did not become idle before timeout; continuation dropped")
     return 0
 
 
@@ -235,6 +379,9 @@ def main(argv: List[str]) -> int:
     if os.environ.get("AUTO_COMPACT_DETACHED") == "1":
         try:
             return _worker(argv)
+        except PaneChanged as exc:
+            _log("stopped: %s" % exc)
+            return 0
         except Exception as exc:  # the worker has no stdout; log and give up
             _log("worker failed: %r" % (exc,))
             return 0

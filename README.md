@@ -169,7 +169,9 @@ The Windows call is `python ~/.claude/bin/auto-compact.py "<summary>"`. In
 `auto-compact.sh` only fires when Claude calls it. Paste this into
 `~/.claude/CLAUDE.md`. Opus's context window is 1M tokens, but the ~180k ceiling
 below still stands — it's a prompt-cache break-even point, not a fraction of the
-window. Tune only if your cache/cost trade-off differs:
+window. Tune only if your cache/cost trade-off differs. (The plugin's rules hook
+reads the ceiling from `CLAUDE_COMPACT_CEILING`; in this manual copy, edit the
+number by hand.)
 
 ```markdown
 # Auto-compact
@@ -254,40 +256,86 @@ them by hand.)
 | `CLAUDE_COMPACT_WINDOW` | `300000` | Denominator for the `%` display. |
 | `CLAUDE_COMPACT_DEBUG` / `_FILE` | unset / `<tempdir>/claude-compact-sensor.log` | Log tiering decisions. `<tempdir>` is `/tmp` on macOS/Linux and `%TEMP%` on Windows. |
 
+**Rules hook** (`inject-rules.py`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CLAUDE_COMPACT_CEILING` | `180000` | Volume ceiling, in tokens, that the injected rule tells Claude to compact at. Accepts `300000`, `300_000` or `300,000`. A missing, invalid or non-positive value gives the default. |
+
+The sensor tiers act on their own, so keep `CLAUDE_COMPACT_SOFT` and
+`CLAUDE_COMPACT_HARD` below the ceiling. Keep all three below Claude Code's own
+auto-compact threshold, so the plugin's summary runs first. For example, with
+Claude Code's `autoCompactWindow` at 400000, set these in the `env` block of
+`~/.claude/settings.json`:
+
+```json
+"CLAUDE_COMPACT_SOFT": "200000",
+"CLAUDE_COMPACT_HARD": "300000",
+"CLAUDE_COMPACT_CEILING": "320000",
+"CLAUDE_COMPACT_WINDOW": "400000"
+```
+
+The rules hook runs at session start, so start a new session after a change.
+
 **Sender** (`auto-compact.sh` and `auto-compact.py`):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AUTO_COMPACT_DEBOUNCE_SECS` | `300` | Per-pane debounce. `0` = back-to-back. |
 | `AUTO_COMPACT_TMUX_ENTER_DELAY_SECS` | `0.4` | Pause before Enter (lets paste detector close). |
+| `AUTO_COMPACT_TYPE_CHUNK` | `100` | Characters typed per `send-keys` call. |
+| `AUTO_COMPACT_TYPE_GAP_SECS` | `0.04` | Pause between chunks. |
+| `AUTO_COMPACT_START_DELAY_SECS` | `1` | Wait before the first idle check. |
+| `AUTO_COMPACT_IDLE_TIMEOUT_SECS` | `600` | Give up (send nothing) if the session is not idle by then. |
+| `AUTO_COMPACT_BUSY_MARKER` | `esc to interrupt` | Footer text that means a turn is running. |
+| `AUTO_COMPACT_PROMPT_MARKER` | `❯` | Text that shows the prompt. |
+| `AUTO_COMPACT_CONTINUATION_START_SECS` | `5` | Wait after `/compact` before the next idle check. |
+| `AUTO_COMPACT_CONTINUATION_TIMEOUT_SECS` | `240` | Give up on the continuation after this time. |
 
 Windows only (`auto-compact.py`):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AUTO_COMPACT_TMUX` | first of `tmux`, `psmux`, `pmux` on `PATH` | Multiplexer CLI to call. |
-| `AUTO_COMPACT_PROMPT_MARKER` | `❯` | Text that shows the prompt is back (for the continuation). |
-| `AUTO_COMPACT_CONTINUATION_START_SECS` | `5` | Wait after `/compact` before looking for the prompt. |
-| `AUTO_COMPACT_CONTINUATION_TIMEOUT_SECS` | `240` | Give up on the continuation after this time. |
 | `AUTO_COMPACT_LOG` | unset | File for the detached worker's log lines. |
 
 ## How it works
 
 The non-obvious engineering, documented inline in `bin/auto-compact.sh`:
 
-- **Submitting without corruption.** Claude Code's TUI treats a long burst as a
-  paste and shows `[Pasted text]` awaiting an explicit Enter; an Enter sent too
-  soon is absorbed as content. The script pauses
-  (`AUTO_COMPACT_TMUX_ENTER_DELAY_SECS`) so the paste detector closes first.
+- **Typing, not pasting.** `tmux send-keys -l` sends the whole text as one
+  burst, and Claude Code's TUI shows a long burst as `[Pasted text #1]`. A
+  slash command inside a paste is not run as a command: Claude Code sends it to
+  the model as a normal message. So the script types the text in chunks of
+  `AUTO_COMPACT_TYPE_CHUNK` characters, `AUTO_COMPACT_TYPE_GAP_SECS` apart,
+  and turns line breaks into spaces. It then pauses
+  (`AUTO_COMPACT_TMUX_ENTER_DELAY_SECS`) before Enter.
 - **Not blocking /compact.** The script self-forks to the background and returns
   immediately, so Claude Code's Bash tool doesn't stall the `/compact` it just
   triggered.
 - **No duplicate wipes.** A per-pane debounce refuses a second compact within
   `AUTO_COMPACT_DEBOUNCE_SECS`, so a fresh summary isn't overwritten before any
   work accumulates on top of it.
+- **Waiting for idle.** The script starts while Claude's own turn is still
+  running. Text typed into a busy session arrives as a mid-turn message, not as
+  a slash command. So the detached copy waits until the pane shows the `❯`
+  prompt and no `esc to interrupt` footer in 2 checks in a row, and only then
+  types `/compact`.
 - **Ordered continuation.** When a follow-up prompt is given, the script waits
-  for the `❯` prompt to reappear before sending it, so it isn't swallowed as
-  part of `/compact`'s summary argument.
+  for the session to be idle again after `/compact` before sending it, so it
+  isn't swallowed as part of `/compact`'s summary argument.
+- **Right pane only.** The script records the pane identity
+  (`#{pid}|#{session_name}|#{pane_id}|#{pane_pid}`) before it detaches, and
+  checks it before each capture and key send. If the pane is gone or now
+  resolves to a different pane, it stops. psmux falls back to another server
+  when `$TMUX` names a stopped one, so `%1` can otherwise reach another session.
+- **Out of copy mode.** If you scroll back in the pane, tmux and psmux put it
+  in copy mode. Keys sent then go to copy mode, not to Claude Code, and
+  `capture-pane` still shows the idle prompt. So before each key send, the
+  script reads `#{pane_in_mode}` and, if it is `1`, sends
+  `send-keys -X cancel`. If the pane stays in copy mode, the script stops. The
+  pane then jumps back to the bottom of the scrollback. The wait for idle does
+  not leave copy mode, so you can scroll back while a turn runs.
 
 ## Tests
 

@@ -21,6 +21,39 @@ import os
 import sys
 from pathlib import Path
 
+# Volume ceiling in the rule text, in tokens. CLAUDE_COMPACT_CEILING overrides
+# it. Keep CLAUDE_COMPACT_SOFT and CLAUDE_COMPACT_HARD (context-sensor.py)
+# below the ceiling, or the sensor asks for a compact first.
+DEFAULT_CEILING = 180_000
+
+
+def ceiling_tokens() -> int:
+    """Return the volume ceiling from CLAUDE_COMPACT_CEILING, or the default.
+
+    Accepts "300000", "300_000" and "300,000". A missing, invalid, or
+    non-positive value gives DEFAULT_CEILING.
+    """
+    raw = os.environ.get("CLAUDE_COMPACT_CEILING", "")
+    raw = raw.strip().replace("_", "").replace(",", "")
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_CEILING
+    return value if value > 0 else DEFAULT_CEILING
+
+
+def ceiling_rule(tokens: int) -> str:
+    """Return trigger 1 of the rule text for a ceiling of tokens."""
+    short = "%dk" % round(tokens / 1000) if tokens >= 1000 else str(tokens)
+    if tokens == DEFAULT_CEILING:
+        why = ("This is the prompt-cache break-even point, NOT a fraction of\n"
+               "   the window — large context windows are not a reason to ride higher.")
+    else:
+        why = ("The user set this ceiling with CLAUDE_COMPACT_CEILING. A larger\n"
+               "   context window is not a reason to ride higher.")
+    return ("1. **Volume ceiling (~%s tokens):** when the active context crosses roughly\n"
+            "   {:,} tokens. %s" % (short, why)).format(tokens)
+
 
 def compact_command(root: Path, windows: bool) -> str:
     """Return the command line that runs the compact script."""
@@ -31,7 +64,8 @@ def compact_command(root: Path, windows: bool) -> str:
     return str(root / "bin" / "auto-compact.sh")
 
 
-def build_rules(script: str, windows: bool) -> str:
+def build_rules(script: str, windows: bool, ceiling: int = DEFAULT_CEILING) -> str:
+    trigger_volume = ceiling_rule(ceiling)
     rules = f"""<auto-compact-plugin>
 # Auto-compact
 
@@ -40,9 +74,7 @@ Compact strictly on volume and major phase shifts, NOT on arbitrary task
 counts — compacting too early wastes prompt-cache economics.
 
 Trigger the compact script ONLY at these moments:
-1. **Volume ceiling (~180k tokens):** when the active context crosses roughly
-   180,000 tokens. This is the prompt-cache break-even point, NOT a fraction of
-   the window — large context windows are not a reason to ride higher.
+{trigger_volume}
 2. **Major phase shifts:** immediately after a plan is finalized (not between
    spec and plan), or after closing a development loop (feature branch finished,
    major bug resolved). Not after trivial sub-tasks.
@@ -95,7 +127,7 @@ def main() -> int:
     env_root = os.environ.get("CLAUDE_PLUGIN_ROOT")
     root = Path(env_root) if env_root else Path(__file__).resolve().parent.parent
     windows = os.name == "nt"
-    rules = build_rules(compact_command(root, windows), windows)
+    rules = build_rules(compact_command(root, windows), windows, ceiling_tokens())
     out = {
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
