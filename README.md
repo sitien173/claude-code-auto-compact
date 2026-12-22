@@ -122,8 +122,8 @@ behavioral rule each session — no symlinks, no `settings.json` edits, no pasti
 into `CLAUDE.md`.
 
 ```text
-/plugin marketplace add sure-scale/claude-code-auto-compact
-/plugin install claude-code-auto-compact@sure-scale
+/plugin marketplace add sitien173/claude-code-auto-compact
+/plugin install claude-code-auto-compact@sitien173
 ```
 
 That's it. The plugin wires up:
@@ -143,7 +143,7 @@ Use this if you don't want the plugin, or want to customize the rule wording.
 ### Clone + symlink
 
 ```bash
-git clone https://github.com/sure-scale/claude-code-auto-compact.git
+git clone https://github.com/sitien173/claude-code-auto-compact.git
 cd claude-code-auto-compact
 chmod +x bin/*.sh bin/*.py
 

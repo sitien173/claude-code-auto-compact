@@ -1,11 +1,11 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-marketplace.json",
-  "name": "sure-scale",
+  "name": "sitien173",
   "owner": {
-    "name": "Sure Scale Private Limited",
-    "url": "https://github.com/sure-scale"
+    "name": "sitien173",
+    "url": "https://github.com/sitien173"
   },
-  "description": "Sure Scale's Claude Code plugins.",
+  "description": "sitien173's Claude Code plugins.",
   "plugins": [
     {
       "name": "claude-code-auto-compact",

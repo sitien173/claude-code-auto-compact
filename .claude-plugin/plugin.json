@@ -5,11 +5,11 @@
   "version": "1.1.0",
   "description": "Fire Claude Code's /compact from the background via tmux (macOS/Linux) or psmux (Windows) — no focus stealing. Compaction triggers at a token ceiling or workflow phase shift, with a Claude-written summary.",
   "author": {
-    "name": "Sure Scale Private Limited",
-    "url": "https://github.com/sure-scale"
+    "name": "sitien173",
+    "url": "https://github.com/sitien173"
   },
-  "homepage": "https://github.com/sure-scale/claude-code-auto-compact",
-  "repository": "https://github.com/sure-scale/claude-code-auto-compact",
+  "homepage": "https://github.com/sitien173/claude-code-auto-compact",
+  "repository": "https://github.com/sitien173/claude-code-auto-compact",
   "license": "MIT",
   "keywords": ["compact", "context", "tmux", "psmux", "windows", "hooks", "auto-compact", "cache"]
 }
