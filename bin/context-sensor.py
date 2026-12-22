@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -75,7 +76,7 @@ _SOFT_TEMPLATE = (
 _HARD_TEMPLATE = (
     "<context-usage status=\"critical\">{total} tokens ({pct}% of "
     "{window_k}k) — hard threshold exceeded. If main session: call "
-    "~/.claude/bin/auto-compact.sh now, before the next tool call. If "
+    "{script} now, before the next tool call. If "
     "subagent: stop, emit <handoff reason=\"context-limit\"> and return "
     "immediately — do NOT compact.</context-usage>"
 )
@@ -83,7 +84,14 @@ _HARD_TEMPLATE = (
 DEFAULT_SOFT = 100_000
 DEFAULT_HARD = 160_000
 DEFAULT_WINDOW = 300_000
-DEFAULT_DEBUG_LOG = "/tmp/claude-compact-sensor.log"
+DEFAULT_DEBUG_LOG = os.path.join(tempfile.gettempdir(), "claude-compact-sensor.log")
+
+# The compact script named in the hard-tier reminder. Windows uses the Python
+# sender (psmux); macOS / Linux use the bash sender (tmux).
+COMPACT_SCRIPT_HINT = (
+    "~/.claude/bin/auto-compact.py" if os.name == "nt"
+    else "~/.claude/bin/auto-compact.sh"
+)
 
 
 def _debug_log(message: str) -> None:
@@ -104,7 +112,9 @@ def render_reminder(tier: str, total: int, window: int) -> str:
     pct = round(100 * total / window) if window > 0 else 0
     window_k = window // 1000
     fmt = _SOFT_TEMPLATE if tier == "soft" else _HARD_TEMPLATE
-    return fmt.format(total=total, pct=pct, window_k=window_k)
+    return fmt.format(
+        total=total, pct=pct, window_k=window_k, script=COMPACT_SCRIPT_HINT
+    )
 
 
 def _env_int(name: str, default: int) -> int:

@@ -15,6 +15,17 @@
 
 set -euo pipefail
 
+# Windows (Git Bash / MSYS / Cygwin): hand off to the Python sender, which
+# drives psmux. Running this bash flow there breaks: Git Bash rewrites the
+# "/compact" argument into a Windows path before psmux sees it.
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*)
+        py=python3
+        python3 --version >/dev/null 2>&1 || py=python
+        exec "$py" "$(dirname "${BASH_SOURCE[0]}")/auto-compact.py" "$@"
+        ;;
+esac
+
 summary="${1:-}"
 continuation="${2:-}"
 

@@ -1,31 +1,38 @@
-#!/usr/bin/env bash
-# SessionStart hook — injects the auto-compact behavioral rules into Claude's
-# context every session (and after a compaction), so the user never has to
-# hand-edit ~/.claude/CLAUDE.md.
-#
-# The rules must reference auto-compact.sh by ABSOLUTE path: the injected text
-# is plain model context and does not undergo ${CLAUDE_PLUGIN_ROOT} expansion,
-# so we resolve the path here at runtime and bake it into the emitted rule.
-#
-# Output: a hookSpecificOutput.additionalContext JSON blob on stdout. Silent
-# no-op on any failure — a hook must never break the session.
+#!/usr/bin/env python3
+"""SessionStart hook: inject the auto-compact behavioral rules.
 
-set -euo pipefail
+Runs every session (and after a compaction), so the user never has to
+hand-edit ~/.claude/CLAUDE.md.
 
-# Resolve the plugin root. CLAUDE_PLUGIN_ROOT is set when run as a plugin hook;
-# fall back to the repo layout (this script lives in bin/) for local testing.
-root="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-script="${root}/bin/auto-compact.sh"
+The rules must reference the compact script by ABSOLUTE path: the injected
+text is plain model context and does not undergo ${CLAUDE_PLUGIN_ROOT}
+expansion, so the path is resolved here at runtime.
 
-# Build the rule text and JSON-encode it safely with python3 (already a
-# dependency of the sensor hook). Passing the script path via argv avoids any
-# quoting issues in the rule body.
-python3 - "$script" <<'PY'
-import json, sys
+* macOS / Linux: the rule invokes bin/auto-compact.sh (tmux).
+* Windows: the rule invokes bin/auto-compact.py (psmux) with this exact Python
+  interpreter. Paths use forward slashes so the command works unchanged in
+  Git Bash and PowerShell (PowerShell needs the & call operator in front).
 
-script = sys.argv[1]
+Output: a hookSpecificOutput.additionalContext JSON blob on stdout. Silent
+no-op on any failure: a hook must never break the session.
+"""
+import json
+import os
+import sys
+from pathlib import Path
 
-rules = f"""<auto-compact-plugin>
+
+def compact_command(root: Path, windows: bool) -> str:
+    """Return the command line that runs the compact script."""
+    if windows:
+        py = Path(sys.executable).as_posix()
+        script = (root / "bin" / "auto-compact.py").as_posix()
+        return '"%s" "%s"' % (py, script)
+    return str(root / "bin" / "auto-compact.sh")
+
+
+def build_rules(script: str, windows: bool) -> str:
+    rules = f"""<auto-compact-plugin>
 # Auto-compact
 
 Checkpoint the conversation by running `{script}` ("the compact script").
@@ -73,12 +80,34 @@ If you are a subagent (spawned via the Task tool) and see
 Stop and return a `<handoff>` as your final output with: done, remaining,
 findings, next-step (exact file/function/command), files-touched.
 </auto-compact-plugin>"""
+    if windows:
+        rules = rules.replace(
+            "</auto-compact-plugin>",
+            "\n# Windows\n\n"
+            "Claude Code must run inside a psmux pane. In the PowerShell tool, put\n"
+            "the call operator in front: & " + script + " \"<summary>\"\n"
+            "</auto-compact-plugin>",
+        )
+    return rules
 
-out = {
-    "hookSpecificOutput": {
-        "hookEventName": "SessionStart",
-        "additionalContext": rules,
+
+def main() -> int:
+    env_root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    root = Path(env_root) if env_root else Path(__file__).resolve().parent.parent
+    windows = os.name == "nt"
+    rules = build_rules(compact_command(root, windows), windows)
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": rules,
+        }
     }
-}
-sys.stdout.write(json.dumps(out))
-PY
+    sys.stdout.write(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(0)

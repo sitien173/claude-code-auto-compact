@@ -10,8 +10,17 @@ from pathlib import Path
 SENSOR = Path(__file__).resolve().parent.parent / "bin" / "context-sensor.py"
 
 
+def base_env():
+    """Minimal environment; Windows Python also needs SYSTEMROOT to start."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": tempfile.gettempdir()}
+    for key in ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
 def run_sensor(stdin_obj, env_extra=None):
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp"}
+    env = base_env()
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
@@ -199,7 +208,7 @@ class TestRenderReminder(unittest.TestCase):
         self.assertIn("85%", text)
         self.assertIn("main session", text)
         self.assertIn("subagent", text)
-        self.assertIn("auto-compact.sh", text)
+        self.assertIn(self.mod.COMPACT_SCRIPT_HINT, text)
         self.assertIn("handoff", text)
 
     def test_percent_rounds_to_integer(self):
@@ -285,7 +294,7 @@ class TestMainEndToEnd(unittest.TestCase):
         self.assertEqual(proc.stdout, "")
 
     def test_malformed_stdin_is_silent(self):
-        env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp"}
+        env = base_env()
         proc = subprocess.run(
             [sys.executable, str(SENSOR)],
             input="not valid json",
@@ -395,9 +404,10 @@ class TestDebugLog(unittest.TestCase):
         }
         self.tmp.write(json.dumps(entry) + "\n")
         self.tmp.flush()
-        self.log_path = tempfile.NamedTemporaryFile(
+        with tempfile.NamedTemporaryFile(
             mode="w", suffix=".log", delete=False
-        ).name
+        ) as log_file:
+            self.log_path = log_file.name
         os.unlink(self.log_path)  # ensure it does not exist yet
 
     def tearDown(self):

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/inject-rules.sh"
+            "command": "if python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi; \"$py\" \"${CLAUDE_PLUGIN_ROOT}/bin/inject-rules.py\""
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/bin/context-sensor.py"
+            "command": "if python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi; \"$py\" \"${CLAUDE_PLUGIN_ROOT}/bin/context-sensor.py\""
           }
         ]
       }
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/bin/context-sensor.py"
+            "command": "if python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi; \"$py\" \"${CLAUDE_PLUGIN_ROOT}/bin/context-sensor.py\""
           }
         ]
       }

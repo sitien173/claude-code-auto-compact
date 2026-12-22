@@ -1,7 +1,8 @@
 # claude-code-auto-compact
 
 Fire Claude Code's `/compact` automatically, from the background, with no focus
-stealing.
+stealing. Runs on macOS and Linux (tmux) and on native Windows
+([psmux](https://github.com/marlocarlo/psmux)).
 
 `/compact` summarizes a long conversation — but it's manual. You have to notice
 the window filling and type it yourself. This project lets **Claude decide when
@@ -11,7 +12,7 @@ summary, so the post-compact session keeps exactly the state that matters.
 
 Two pieces, both shipped here:
 
-1. **`auto-compact.sh`** — submits `/compact <summary>` (+ optional follow-up
+1. **`auto-compact.sh`** (macOS/Linux) / **`auto-compact.py`** (Windows) — submits `/compact <summary>` (+ optional follow-up
    prompt) into the running session, driven by a behavioral rule that tells
    Claude when to call it.
 2. **`context-sensor.py`** — a hook that measures live token usage and injects a
@@ -31,17 +32,47 @@ Terminal.app, …).
 
 Not in tmux → no-ops silently. Safe to call unconditionally.
 
+On Windows, psmux plays the role of tmux. It has a tmux-compatible CLI
+(`send-keys`, `capture-pane`) and sets `$TMUX` / `$TMUX_PANE` in its panes.
+`auto-compact.py` drives it from Python, because Git Bash rewrites the
+`/compact` argument into a Windows path (`C:/Program Files/Git/compact`) when
+it calls a native `.exe`.
+
 ## Requirements
 
-- Claude Code, `tmux`, Python 3.8+ (for the sensor hook).
-- **macOS or Linux.** The scripts are plain bash + tmux + coreutils
-  (`auto-compact.sh`) and pure Python (`context-sensor.py`) — no OS-specific
-  dependencies. (Windows is untested; it may work under WSL2 but isn't supported
-  yet.)
+- Claude Code and Python 3.8+ (for the hooks).
+- **macOS / Linux:** `tmux`, bash, coreutils.
+- **Windows 10/11 (native):** [psmux](https://github.com/marlocarlo/psmux) 3.x.
+  Tested with psmux 3.4.0 and Python 3.14. The hooks need a POSIX `sh`, which
+  Git for Windows provides (Claude Code on Windows already uses it).
 
 ---
 
-## Step 1 (everyone): run Claude Code inside tmux
+## Step 1 (Windows): run Claude Code inside psmux
+
+Install psmux, then open a **new** terminal so the updated `PATH` loads:
+
+```powershell
+winget install marlocarlo.psmux
+```
+
+Start a psmux session and run Claude Code in it:
+
+```powershell
+psmux new-session -s cc
+claude
+```
+
+Check that the pane is detected (run inside the psmux pane):
+
+```powershell
+$env:TMUX; $env:TMUX_PANE
+```
+
+Both must print a value. If they are empty, `auto-compact.py` skips with a
+notice. Then continue at Step 2.
+
+## Step 1 (macOS / Linux): run Claude Code inside tmux
 
 Both install paths require Claude Code to run inside tmux so `$TMUX_PANE` is set.
 
@@ -99,6 +130,8 @@ That's it. The plugin wires up:
 
 - **SessionStart hook** → injects the auto-compact rule (with the bundled
   script's resolved absolute path) every session, including after a compaction.
+  On Windows the rule calls `auto-compact.py` with the hook's Python
+  interpreter.
 - **UserPromptSubmit + PostToolUse hooks** → run the context sensor.
 
 Tune behavior with the [environment variables](#configuration) below.
@@ -118,6 +151,18 @@ mkdir -p ~/.claude/bin
 ln -s "$(pwd)/bin/auto-compact.sh"    ~/.claude/bin/auto-compact.sh
 ln -s "$(pwd)/bin/context-sensor.py"  ~/.claude/bin/context-sensor.py # sensor hook only
 ```
+
+On Windows, copy the scripts instead of linking them, and use
+`~/.claude/bin/auto-compact.py` wherever this section says `auto-compact.sh`:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.claude\bin" | Out-Null
+Copy-Item bin\auto-compact.py, bin\context-sensor.py "$HOME\.claude\bin\"
+```
+
+The Windows call is `python ~/.claude/bin/auto-compact.py "<summary>"`. In
+`settings.json`, the sensor hook command is
+`python ~/.claude/bin/context-sensor.py`.
 
 ### Add the rule to CLAUDE.md
 
@@ -207,14 +252,24 @@ them by hand.)
 | `CLAUDE_COMPACT_SOFT` | `100000` | Soft-tier token threshold. |
 | `CLAUDE_COMPACT_HARD` | `160000` | Hard-tier token threshold. |
 | `CLAUDE_COMPACT_WINDOW` | `300000` | Denominator for the `%` display. |
-| `CLAUDE_COMPACT_DEBUG` / `_FILE` | unset / `/tmp/claude-compact-sensor.log` | Log tiering decisions. |
+| `CLAUDE_COMPACT_DEBUG` / `_FILE` | unset / `<tempdir>/claude-compact-sensor.log` | Log tiering decisions. `<tempdir>` is `/tmp` on macOS/Linux and `%TEMP%` on Windows. |
 
-**Sender** (`auto-compact.sh`):
+**Sender** (`auto-compact.sh` and `auto-compact.py`):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AUTO_COMPACT_DEBOUNCE_SECS` | `300` | Per-pane debounce. `0` = back-to-back. |
 | `AUTO_COMPACT_TMUX_ENTER_DELAY_SECS` | `0.4` | Pause before Enter (lets paste detector close). |
+
+Windows only (`auto-compact.py`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AUTO_COMPACT_TMUX` | first of `tmux`, `psmux`, `pmux` on `PATH` | Multiplexer CLI to call. |
+| `AUTO_COMPACT_PROMPT_MARKER` | `❯` | Text that shows the prompt is back (for the continuation). |
+| `AUTO_COMPACT_CONTINUATION_START_SECS` | `5` | Wait after `/compact` before looking for the prompt. |
+| `AUTO_COMPACT_CONTINUATION_TIMEOUT_SECS` | `240` | Give up on the continuation after this time. |
+| `AUTO_COMPACT_LOG` | unset | File for the detached worker's log lines. |
 
 ## How it works
 
@@ -240,7 +295,13 @@ The non-obvious engineering, documented inline in `bin/auto-compact.sh`:
 python3 -m unittest discover tests -v
 ```
 
-Covers the sensor's token parsing and tiering; no tmux required.
+Covers the sensor's token parsing and tiering, the sender helpers, and the
+rules hook; no tmux required. To also run the end-to-end test against a
+scratch psmux/tmux session (it never touches your own pane):
+
+```bash
+AUTO_COMPACT_MUX_TEST=1 python -m unittest discover tests -v
+```
 
 ## License
 
