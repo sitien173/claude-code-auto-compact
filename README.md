@@ -240,6 +240,13 @@ is ephemeral). Stop and return a `<handoff>` with: done, remaining, findings,
 next-step (exact file/function/command), files-touched.
 ````
 
+In a subagent, Claude Code gives the hook the main session's
+`transcript_path` plus an `agent_id`. So the sensor measures the subagent's own
+transcript (`<session>/subagents/agent-<agent_id>.jsonl`) instead, and sends a
+subagent only the hard tier, marked `scope="subagent"`. If that file is not
+found, the sensor sends nothing, so the main session's usage never makes a
+subagent stop.
+
 (The plugin injects both of these rule blocks automatically — manual users paste
 them by hand.)
 

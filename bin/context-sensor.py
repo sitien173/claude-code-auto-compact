@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -75,9 +76,15 @@ _SOFT_TEMPLATE = (
 
 _HARD_TEMPLATE = (
     "<context-usage status=\"critical\">{total} tokens ({pct}% of "
-    "{window_k}k) — hard threshold exceeded. If main session: call "
-    "{script} now, before the next tool call. If "
-    "subagent: stop, emit <handoff reason=\"context-limit\"> and return "
+    "{window_k}k) — hard threshold exceeded. Main session: call "
+    "{script} now, before the next tool call.</context-usage>"
+)
+
+# Sent only inside a subagent, and only for the subagent's own context.
+_SUBAGENT_HARD_TEMPLATE = (
+    "<context-usage status=\"critical\" scope=\"subagent\">{total} tokens "
+    "({pct}% of {window_k}k) in this subagent's own context — hard threshold "
+    "exceeded. Stop, emit <handoff reason=\"context-limit\"> and return "
     "immediately — do NOT compact.</context-usage>"
 )
 
@@ -105,13 +112,37 @@ def _debug_log(message: str) -> None:
         pass
 
 
-def render_reminder(tier: str, total: int, window: int) -> str:
-    """Build the reminder XML for a given tier. Returns '' for 'under'."""
-    if tier == "under":
+def subagent_transcript_path(transcript_path: str, agent_id: str) -> Optional[str]:
+    """Return the subagent's own transcript path, or None.
+
+    In a subagent, hook input carries agent_id, but transcript_path still
+    names the main session's transcript. Claude Code keeps each subagent's
+    transcript at <session>/subagents/agent-<agent_id>.jsonl next to the
+    main <session>.jsonl. This layout is not documented, so the caller must
+    check that the file exists.
+    """
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", agent_id or "")
+    if not safe or not transcript_path:
+        return None
+    base = Path(transcript_path)
+    return str(base.with_suffix("") / "subagents" / ("agent-%s.jsonl" % safe))
+
+
+def render_reminder(tier: str, total: int, window: int,
+                    subagent: bool = False) -> str:
+    """Build the reminder XML for a given tier. Returns '' for 'under'.
+
+    A subagent gets only the hard tier: it cannot compact, so the soft tier
+    has nothing for it to do.
+    """
+    if tier == "under" or (subagent and tier == "soft"):
         return ""
     pct = round(100 * total / window) if window > 0 else 0
     window_k = window // 1000
-    fmt = _SOFT_TEMPLATE if tier == "soft" else _HARD_TEMPLATE
+    if subagent:
+        fmt = _SUBAGENT_HARD_TEMPLATE
+    else:
+        fmt = _SOFT_TEMPLATE if tier == "soft" else _HARD_TEMPLATE
     return fmt.format(
         total=total, pct=pct, window_k=window_k, script=COMPACT_SCRIPT_HINT
     )
@@ -147,6 +178,20 @@ def main() -> int:
     if not transcript_path:
         return 0
 
+    # In a subagent, transcript_path names the main session's transcript, so
+    # its usage is the parent's. Measure the subagent's own transcript, and
+    # stay silent when it cannot be found: a parent's number must never make
+    # a subagent stop.
+    agent_id = payload.get("agent_id")
+    subagent = bool(agent_id)
+    if subagent:
+        own = subagent_transcript_path(transcript_path, str(agent_id))
+        if not own or not Path(own).is_file():
+            _debug_log(f"event={event_name} agent_id={agent_id} "
+                       "subagent transcript not found; silent")
+            return 0
+        transcript_path = own
+
     total = parse_last_assistant_usage(transcript_path)
     if total is None:
         return 0
@@ -157,12 +202,12 @@ def main() -> int:
 
     tier = compute_tier(total, soft, hard)
     _debug_log(
-        f"event={event_name} total={total} soft={soft} hard={hard} tier={tier}"
+        f"event={event_name} role={'subagent' if subagent else 'main'} "
+        f"total={total} soft={soft} hard={hard} tier={tier}"
     )
-    if tier == "under":
+    reminder = render_reminder(tier, total, window, subagent)
+    if not reminder:
         return 0
-
-    reminder = render_reminder(tier, total, window)
     output = {
         "hookSpecificOutput": {
             "hookEventName": event_name,

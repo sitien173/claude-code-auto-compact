@@ -201,15 +201,32 @@ class TestRenderReminder(unittest.TestCase):
         self.assertIn("natural stop point", text)
         self.assertNotIn("status=\"critical\"", text)
 
-    def test_hard_contains_critical_status_and_both_role_branches(self):
+    def test_hard_main_names_compact_script(self):
         text = self.mod.render_reminder("hard", 170_000, 200_000)
         self.assertIn("status=\"critical\"", text)
         self.assertIn("170000", text)
         self.assertIn("85%", text)
-        self.assertIn("main session", text)
-        self.assertIn("subagent", text)
+        self.assertIn("Main session", text)
         self.assertIn(self.mod.COMPACT_SCRIPT_HINT, text)
+        self.assertNotIn("handoff", text)
+
+    def test_hard_subagent_asks_for_handoff_only(self):
+        text = self.mod.render_reminder("hard", 170_000, 200_000, subagent=True)
+        self.assertIn("status=\"critical\" scope=\"subagent\"", text)
         self.assertIn("handoff", text)
+        self.assertIn("do NOT compact", text)
+        self.assertNotIn(self.mod.COMPACT_SCRIPT_HINT, text)
+
+    def test_soft_subagent_is_empty(self):
+        self.assertEqual(
+            self.mod.render_reminder("soft", 120_000, 200_000, subagent=True), ""
+        )
+
+    def test_subagent_transcript_path(self):
+        p = self.mod.subagent_transcript_path("/p/proj/sess.jsonl", "a1b2")
+        self.assertEqual(Path(p), Path("/p/proj/sess/subagents/agent-a1b2.jsonl"))
+        self.assertIsNone(self.mod.subagent_transcript_path("/p/s.jsonl", ""))
+        self.assertIsNone(self.mod.subagent_transcript_path("/p/s.jsonl", "../.."))
 
     def test_percent_rounds_to_integer(self):
         text = self.mod.render_reminder("soft", 123_456, 200_000)
@@ -305,6 +322,76 @@ class TestMainEndToEnd(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(proc.stdout, "")
+
+
+def _usage_line(total):
+    return json.dumps({
+        "type": "assistant",
+        "message": {"usage": {
+            "input_tokens": total, "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0, "output_tokens": 0,
+        }},
+    }) + "\n"
+
+
+class TestSubagent(unittest.TestCase):
+    """A hook in a subagent gets the main transcript_path plus agent_id."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.main = os.path.join(self.dir, "sess.jsonl")
+        with open(self.main, "w", encoding="utf-8") as fh:
+            fh.write(_usage_line(170_000))  # main session is critical
+        self.subdir = os.path.join(self.dir, "sess", "subagents")
+        os.makedirs(self.subdir)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _sub(self, agent_id, total):
+        path = os.path.join(self.subdir, "agent-%s.jsonl" % agent_id)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(_usage_line(total))
+
+    def _run(self, agent_id):
+        return run_sensor({
+            "hook_event_name": "PostToolUse",
+            "transcript_path": self.main,
+            "agent_id": agent_id,
+            "agent_type": "general-purpose",
+        })
+
+    def test_parent_usage_does_not_reach_subagent(self):
+        self._sub("abc", 50_000)
+        proc = self._run("abc")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_missing_subagent_transcript_is_silent(self):
+        proc = self._run("nofile")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_subagent_soft_tier_is_silent(self):
+        self._sub("abc", 120_000)
+        self.assertEqual(self._run("abc").stdout, "")
+
+    def test_subagent_own_hard_tier_asks_for_handoff(self):
+        self._sub("abc", 180_000)
+        proc = self._run("abc")
+        ctx = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("scope=\"subagent\"", ctx)
+        self.assertIn("180000", ctx)
+        self.assertIn("handoff", ctx)
+
+    def test_main_session_still_gets_critical(self):
+        proc = run_sensor({
+            "hook_event_name": "PostToolUse",
+            "transcript_path": self.main,
+        })
+        ctx = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("status=\"critical\">170000", ctx)
 
 
 class TestEnvOverrides(unittest.TestCase):
